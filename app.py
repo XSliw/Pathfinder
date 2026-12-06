@@ -5,8 +5,10 @@ Python 3.12+, Streamlit >= 1.67.0.
 """
 from __future__ import annotations
 
+import base64
 import bisect
 import concurrent.futures
+import io
 import math
 import re
 import threading
@@ -14,6 +16,7 @@ from datetime import datetime, time, timedelta
 from typing import Any
 
 import altair as alt
+from PIL import Image
 import gpxpy
 import gpxpy.gpx
 import numpy as np
@@ -45,7 +48,7 @@ HTTP_HEADERS = {"User-Agent": "PathfinderTactical/5.1 (field-navigation-planner)
 BROUTER_BASE_URL = "https://brouter.de/brouter"
 OVERPASS_ENDPOINTS = (
     "https://overpass-api.de/api/interpreter",
-    "https://overpass.kumi.systems/api/interpreter",
+    "https://lz4.overpass-api.de/api/interpreter",
     "https://overpass.private.coffee/api/interpreter",
 )
 OPEN_METEO_ELEV_URL = "https://api.open-meteo.com/v1/elevation"
@@ -555,6 +558,31 @@ def _build_polygons_from_osm(elements: list[dict[str, Any]]) -> tuple[list[Polyg
     return water_polys, swamp_polys
 
 
+def _query_single_overpass(endpoint: str, query: str) -> tuple[list[dict[str, Any]] | None, str]:
+    """Одиночный запрос к зеркалу Overpass (таймаут 3.5 сек)."""
+    try:
+        resp = requests.post(
+            endpoint,
+            data={"data": query},
+            headers={**HTTP_HEADERS, "Accept": "application/json"},
+            timeout=3.5,
+        )
+        if not resp.ok:
+            return None, f"HTTP {resp.status_code}"
+        raw_text = (resp.text or "").strip()
+        if not raw_text or not raw_text.startswith("{"):
+            return None, "пустой ответ / перегрузка зеркала"
+        payload = resp.json()
+        elements = payload.get("elements")
+        if not isinstance(elements, list):
+            return None, "нет списка elements"
+        return elements, "ok"
+    except requests.Timeout:
+        return None, "таймаут 3.5с"
+    except Exception as exc:
+        return None, str(exc)[:90]
+
+
 @st.cache_data(ttl=3600, show_spinner=False)
 def fetch_water_swamp_wkt(
     south: float,
@@ -563,57 +591,37 @@ def fetch_water_swamp_wkt(
     east: float,
     retry_token: int = 0,
 ) -> tuple[list[str], list[str], bool, str]:
-    """Один пакетный запрос водоемов и болот на весь район маршрута (быстрые зеркала Overpass)."""
+    """Один пакетный запрос водоемов и болот на весь район маршрута (параллельная гонка зеркал, 3.5с)."""
     _ = retry_token
     if (north - south) > 1.2 or (east - west) > 1.8:
         return [], [], False, "Район слишком велик для автозагрузки водоемов (>130 км)."
 
     box = f"({south:.5f},{west:.5f},{north:.5f},{east:.5f})"
     query = (
-        "[out:json][timeout:4];"
+        "[out:json][timeout:3];"
         "("
         f'way["natural"="water"]{box};'
         f'relation["natural"="water"]{box};'
         f'way["waterway"="riverbank"]{box};'
-        f'relation["waterway"="riverbank"]{box};'
         f'way["natural"="wetland"]{box};'
-        f'relation["natural"="wetland"]{box};'
         ");"
         "out tags geom qt;"
     )
 
     last_err = ""
-    for endpoint in OVERPASS_ENDPOINTS:
-        try:
-            resp = requests.post(
-                endpoint,
-                data={"data": query},
-                headers={**HTTP_HEADERS, "Accept": "application/json"},
-                timeout=3.5,
-            )
-            if not resp.ok:
-                last_err = f"HTTP {resp.status_code}"
-                continue
-            raw_text = (resp.text or "").strip()
-            if not raw_text or not raw_text.startswith("{"):
-                last_err = "пустой ответ / перегрузка зеркала"
-                continue
-            payload = resp.json()
-            elements = payload.get("elements")
-            if not isinstance(elements, list):
-                last_err = "нет списка elements"
-                continue
-            waters, swamps = _build_polygons_from_osm(elements)
-            return (
-                [p.wkt for p in waters],
-                [p.wkt for p in swamps],
-                True,
-                f"Overpass онлайн: {len(waters)} водоемов, {len(swamps)} болот",
-            )
-        except requests.Timeout:
-            last_err = "таймаут 3.5с"
-        except Exception as exc:
-            last_err = str(exc)[:100]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(OVERPASS_ENDPOINTS)) as pool:
+        futs = [pool.submit(_query_single_overpass, ep, query) for ep in OVERPASS_ENDPOINTS]
+        for fut in concurrent.futures.as_completed(futs):
+            elements, err = fut.result()
+            if elements is not None:
+                waters, swamps = _build_polygons_from_osm(elements)
+                return (
+                    [p.wkt for p in waters],
+                    [p.wkt for p in swamps],
+                    True,
+                    f"Overpass онлайн: {len(waters)} водоемов, {len(swamps)} болот",
+                )
+            last_err = err
 
     return [], [], False, f"Офлайн-режим водоемов (Overpass: {last_err})"
 
@@ -1360,6 +1368,140 @@ def auto_view_for_coords(coords: list[tuple[float, float]]) -> tuple[float, floa
     return clat, clon, z
 
 
+def _latlon_to_tile(lat: float, lon: float, z: int) -> tuple[int, int]:
+    """Перевод WGS-84 (lat, lon) в индексы XYZ-тайла (x, y) на масштабе z."""
+    lat_c = max(-85.05112878, min(85.05112878, lat))
+    n = 2 ** z
+    x = int((lon + 180.0) / 360.0 * n)
+    y = int((1.0 - math.asinh(math.tan(math.radians(lat_c))) / math.pi) / 2.0 * n)
+    return max(0, min(n - 1, x)), max(0, min(n - 1, y))
+
+
+def _tile_to_latlon(x: int, y: int, z: int) -> tuple[float, float]:
+    """Перевод северо-западного угла XYZ-тайла (x, y) обратно в WGS-84 (lat, lon)."""
+    n = 2 ** z
+    lon = x / n * 360.0 - 180.0
+    lat = math.degrees(math.atan(math.sinh(math.pi * (1.0 - 2.0 * y / n))))
+    return lat, lon
+
+
+def _download_single_tile(url: str) -> bytes | None:
+    """Загружает один растровый тайл с коротким таймаутом."""
+    try:
+        r = requests.get(url, headers=HTTP_HEADERS, timeout=2.5)
+        if r.ok and r.headers.get("Content-Type", "").lower().startswith("image/"):
+            return r.content
+    except Exception:
+        pass
+    return None
+
+
+@st.cache_data(ttl=3600, max_entries=24, show_spinner=False)
+def fetch_basemap_mosaic(
+    layer_name: str,
+    z: int,
+    x_min: int,
+    y_min: int,
+    x_max: int,
+    y_max: int,
+) -> tuple[str | None, list[float]]:
+    """Склеивает растровую подложку (OpenTopoMap / OSM / Esri) в JPEG data-URI для BitmapLayer."""
+    cfg = MAP_LAYERS[layer_name]
+    templates = cfg["tiles"]
+    cols = x_max - x_min + 1
+    rows = y_max - y_min + 1
+
+    # Точные границы Web Mercator для бесшовного наложения в deck.gl BitmapLayer
+    north, west = _tile_to_latlon(x_min, y_min, z)
+    south, east = _tile_to_latlon(x_max + 1, y_max + 1, z)
+    bounds = [west, south, east, north]
+
+    tasks: list[tuple[int, int, str]] = []
+    idx = 0
+    for tx in range(x_min, x_max + 1):
+        for ty in range(y_min, y_max + 1):
+            tpl = templates[idx % len(templates)]
+            url = tpl.replace("{z}", str(z)).replace("{x}", str(tx)).replace("{y}", str(ty))
+            tasks.append((tx - x_min, ty - y_min, url))
+            idx += 1
+
+    canvas = Image.new("RGB", (cols * 256, rows * 256), (235, 240, 238))
+    ok_count = 0
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        fut_map = {pool.submit(_download_single_tile, url): (cx, cy) for cx, cy, url in tasks}
+        for fut in concurrent.futures.as_completed(fut_map):
+            cx, cy = fut_map[fut]
+            raw = fut.result()
+            if raw:
+                try:
+                    with Image.open(io.BytesIO(raw)) as tile_im:
+                        canvas.paste(tile_im.convert("RGB"), (cx * 256, cy * 256))
+                        ok_count += 1
+                except Exception:
+                    pass
+
+    if ok_count == 0 or ok_count < len(tasks) * 0.25:
+        return None, bounds
+
+    buf = io.BytesIO()
+    canvas.save(buf, format="JPEG", quality=85, optimize=True)
+    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    return f"data:image/jpeg;base64,{b64}", bounds
+
+
+def build_raster_basemap_layer(
+    layer_name: str,
+    ref_coords: list[tuple[float, float]],
+    center_lat: float,
+    center_lon: float,
+    zoom: float,
+) -> pdk.Layer | None:
+    """Формирует растровый слой подложки OpenTopoMap / OSM Standard / Esri World Imagery."""
+    if ref_coords:
+        lats = [c[0] for c in ref_coords]
+        lons = [c[1] for c in ref_coords]
+        pad_lat = max(0.025, (max(lats) - min(lats)) * 0.30)
+        pad_lon = max(0.04, (max(lons) - min(lons)) * 0.30)
+        south, north = min(lats) - pad_lat, max(lats) + pad_lat
+        west, east = min(lons) - pad_lon, max(lons) + pad_lon
+    else:
+        south, north = center_lat - 0.05, center_lat + 0.05
+        west, east = center_lon - 0.08, center_lon + 0.08
+
+    max_z = min(14, int(MAP_LAYERS[layer_name]["maxzoom"]))
+    chosen_z = max_z
+    x_min = y_min = x_max = y_max = 0
+
+    for z in range(max_z, 8, -1):
+        x0, y0 = _latlon_to_tile(north, west, z)
+        x1, y1 = _latlon_to_tile(south, east, z)
+        x_lo, x_hi = min(x0, x1), max(x0, x1)
+        y_lo, y_hi = min(y0, y1), max(y0, y1)
+        if (x_hi - x_lo + 1) * (y_hi - y_lo + 1) <= 36:
+            chosen_z = z
+            x_min, x_max, y_min, y_max = x_lo, x_hi, y_lo, y_hi
+            break
+    else:
+        chosen_z = 9
+        x0, y0 = _latlon_to_tile(north, west, chosen_z)
+        x1, y1 = _latlon_to_tile(south, east, chosen_z)
+        x_min, x_max = min(x0, x1), max(x0, x1)
+        y_min, y_max = min(y0, y1), max(y0, y1)
+
+    data_uri, bounds = fetch_basemap_mosaic(layer_name, chosen_z, x_min, y_min, x_max, y_max)
+    if not data_uri:
+        return None
+
+    return pdk.Layer(
+        "BitmapLayer",
+        id=f"raster-basemap-{layer_name}",
+        image=data_uri,
+        bounds=bounds,
+        pickable=False,
+    )
+
+
 def build_pydeck_map(
     waypoints_df: pd.DataFrame,
     legs: list[dict[str, Any]],
@@ -1374,30 +1516,17 @@ def build_pydeck_map(
     zoom: float,
 ) -> pdk.Deck:
     """Собирает мультислойную тактическую карту PyDeck с сеткой СК-42 и цветной ниткой."""
-    tile_cfg = MAP_LAYERS[layer_name]
-    map_style = {
-        "version": 8,
-        "sources": {
-            "basemap": {
-                "type": "raster",
-                "tiles": tile_cfg["tiles"],
-                "tileSize": 256,
-                "maxzoom": tile_cfg["maxzoom"],
-                "attribution": tile_cfg["attribution"],
-            }
-        },
-        "layers": [
-            {
-                "id": "basemap-layer",
-                "type": "raster",
-                "source": "basemap",
-                "minzoom": 0,
-                "maxzoom": 20,
-            }
-        ],
-    }
-
     layers: list[pdk.Layer] = []
+
+    all_route_coords, _ = flatten_route_coords(legs)
+    ref_coords = all_route_coords or [
+        (float(r["lat"]), float(r["lon"])) for _, r in waypoints_df.iterrows()
+    ]
+
+    # 0. Растровая подложка (OpenTopoMap / OSM Standard / Esri World Imagery) через BitmapLayer
+    basemap_layer = build_raster_basemap_layer(layer_name, ref_coords, center_lat, center_lon, zoom)
+    if basemap_layer is not None:
+        layers.append(basemap_layer)
 
     # 1. Болота и открытая вода (Overpass)
     if swamp_polys:
@@ -1447,10 +1576,6 @@ def build_pydeck_map(
             )
 
     # 2. Километровая сетка СК-42 (1 км)
-    all_route_coords, _ = flatten_route_coords(legs)
-    ref_coords = all_route_coords or [
-        (float(r["lat"]), float(r["lon"])) for _, r in waypoints_df.iterrows()
-    ]
     if show_sk42_grid and ref_coords:
         grid_lines, grid_labels = generate_sk42_grid(ref_coords, zone)
         if grid_lines:
@@ -1663,9 +1788,8 @@ def build_pydeck_map(
             pitch=0,
             bearing=0,
         ),
-        map_provider="mapbox",
-        api_keys={"mapbox": ""},
-        map_style=map_style,
+        map_provider="carto",
+        map_style="road",
         height=520,
         tooltip={
             "html": "<b>{name}</b><br/>{info}",
