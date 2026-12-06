@@ -46,6 +46,7 @@ BROUTER_BASE_URL = "https://brouter.de/brouter"
 OVERPASS_ENDPOINTS = (
     "https://overpass-api.de/api/interpreter",
     "https://overpass.kumi.systems/api/interpreter",
+    "https://overpass.private.coffee/api/interpreter",
 )
 OPEN_METEO_ELEV_URL = "https://api.open-meteo.com/v1/elevation"
 
@@ -62,7 +63,11 @@ SEG_OVERRIDES = [SEG_OVERRIDE_AUTO, SEG_OVERRIDE_TRAIL, SEG_OVERRIDE_FOREST]
 
 MAP_LAYERS = {
     "OpenTopoMap": {
-        "tiles": ["https://a.tile.opentopomap.org/{z}/{x}/{y}.png"],
+        "tiles": [
+            "https://a.tile.opentopomap.org/{z}/{x}/{y}.png",
+            "https://b.tile.opentopomap.org/{z}/{x}/{y}.png",
+            "https://c.tile.opentopomap.org/{z}/{x}/{y}.png",
+        ],
         "maxzoom": 17,
         "attribution": "© OpenStreetMap, SRTM | OpenTopoMap",
     },
@@ -556,14 +561,16 @@ def fetch_water_swamp_wkt(
     west: float,
     north: float,
     east: float,
+    retry_token: int = 0,
 ) -> tuple[list[str], list[str], bool, str]:
-    """Один пакетный запрос водоемов и болот на весь район маршрута (таймаут 3.5 сек)."""
+    """Один пакетный запрос водоемов и болот на весь район маршрута (быстрые зеркала Overpass)."""
+    _ = retry_token
     if (north - south) > 1.2 or (east - west) > 1.8:
         return [], [], False, "Район слишком велик для автозагрузки водоемов (>130 км)."
 
     box = f"({south:.5f},{west:.5f},{north:.5f},{east:.5f})"
     query = (
-        "[out:json][timeout:3];"
+        "[out:json][timeout:4];"
         "("
         f'way["natural"="water"]{box};'
         f'relation["natural"="water"]{box};'
@@ -572,7 +579,7 @@ def fetch_water_swamp_wkt(
         f'way["natural"="wetland"]{box};'
         f'relation["natural"="wetland"]{box};'
         ");"
-        "out body geom;"
+        "out tags geom qt;"
     )
 
     last_err = ""
@@ -581,16 +588,20 @@ def fetch_water_swamp_wkt(
             resp = requests.post(
                 endpoint,
                 data={"data": query},
-                headers=HTTP_HEADERS,
+                headers={**HTTP_HEADERS, "Accept": "application/json"},
                 timeout=3.5,
             )
             if not resp.ok:
                 last_err = f"HTTP {resp.status_code}"
                 continue
+            raw_text = (resp.text or "").strip()
+            if not raw_text or not raw_text.startswith("{"):
+                last_err = "пустой ответ / перегрузка зеркала"
+                continue
             payload = resp.json()
             elements = payload.get("elements")
             if not isinstance(elements, list):
-                last_err = "Пустой ответ Overpass"
+                last_err = "нет списка elements"
                 continue
             waters, swamps = _build_polygons_from_osm(elements)
             return (
@@ -599,15 +610,18 @@ def fetch_water_swamp_wkt(
                 True,
                 f"Overpass онлайн: {len(waters)} водоемов, {len(swamps)} болот",
             )
+        except requests.Timeout:
+            last_err = "таймаут 3.5с"
         except Exception as exc:
-            last_err = str(exc)[:120]
+            last_err = str(exc)[:100]
 
-    return [], [], False, f"Офлайн-режим водоемов (Overpass недоступен: {last_err})"
+    return [], [], False, f"Офлайн-режим водоемов (Overpass: {last_err})"
 
 
 def load_water_swamp_polys(
     coords_latlon: list[tuple[float, float]],
     pad_deg: float = 0.03,
+    retry_token: int = 0,
 ) -> tuple[list[Polygon], list[Polygon], bool, str]:
     """Загружает и десериализует полигоны воды и болот на весь район маршрута."""
     if not coords_latlon:
@@ -618,7 +632,7 @@ def load_water_swamp_polys(
     north = round(max(lats) + pad_deg, 3)
     west = round(min(lons) - pad_deg * 1.4, 3)
     east = round(max(lons) + pad_deg * 1.4, 3)
-    w_wkts, s_wkts, online, msg = fetch_water_swamp_wkt(south, west, north, east)
+    w_wkts, s_wkts, online, msg = fetch_water_swamp_wkt(south, west, north, east, retry_token)
     return (
         [shapely_wkt.loads(w) for w in w_wkts],
         [shapely_wkt.loads(s) for s in s_wkts],
@@ -1041,6 +1055,8 @@ def init_session_state() -> None:
         st.session_state.map_focus = None
     if "auto_avoid_water" not in st.session_state:
         st.session_state.auto_avoid_water = True
+    if "overpass_retry" not in st.session_state:
+        st.session_state.overpass_retry = 0
     if "notice_msg" not in st.session_state:
         st.session_state.notice_msg = None
 
@@ -1647,7 +1663,10 @@ def build_pydeck_map(
             pitch=0,
             bearing=0,
         ),
+        map_provider="mapbox",
+        api_keys={"mapbox": ""},
         map_style=map_style,
+        height=520,
         tooltip={
             "html": "<b>{name}</b><br/>{info}",
             "style": {
@@ -2142,14 +2161,37 @@ def main() -> None:
         page_title=APP_TITLE,
         page_icon="🧭",
         layout="wide",
-        initial_sidebar_state="expanded",
+        initial_sidebar_state="auto",
     )
     init_session_state()
 
     st.markdown(
         """
         <style>
-        .block-container { padding-top: 1.2rem; padding-bottom: 2rem; }
+        .block-container {
+            padding-top: 4rem !important;
+            padding-bottom: 2.5rem;
+        }
+        .stTabs [data-baseweb="tab-list"] {
+            gap: 6px;
+            overflow-x: auto;
+            flex-wrap: nowrap;
+            padding-bottom: 4px;
+            scrollbar-width: thin;
+        }
+        .stTabs [data-baseweb="tab"] {
+            white-space: nowrap;
+            flex-shrink: 0;
+            padding-left: 12px;
+            padding-right: 12px;
+        }
+        @media (max-width: 768px) {
+            .block-container {
+                padding-top: 4.4rem !important;
+                padding-left: 0.75rem !important;
+                padding-right: 0.75rem !important;
+            }
+        }
         .crosshair-bar {
             background: linear-gradient(90deg, #0f172a 0%, #1e293b 100%);
             color: #f8fafc;
@@ -2265,7 +2307,10 @@ def main() -> None:
     active_df = waypoints_df[waypoints_df["Активна"]].copy().reset_index(drop=True)
 
     all_wp_coords = [(float(r["lat"]), float(r["lon"])) for _, r in waypoints_df.iterrows()]
-    water_polys, swamp_polys, overpass_online, overpass_msg = load_water_swamp_polys(all_wp_coords)
+    water_polys, swamp_polys, overpass_online, overpass_msg = load_water_swamp_polys(
+        all_wp_coords,
+        retry_token=st.session_state.overpass_retry,
+    )
     wet_wp_indices = find_points_in_water(waypoints_df, water_polys)
 
     legs = compute_all_legs(
@@ -2370,7 +2415,11 @@ def main() -> None:
                 st.caption(f"🟢 {overpass_msg} · Активных КП: {len(active_df)} из {len(waypoints_df)}")
 
         with col_st2:
-            if water_warn_legs and not auto_avoid_water:
+            if not overpass_online:
+                if st.button("🔄 Повторить загрузку водоемов", width="stretch"):
+                    st.session_state.overpass_retry += 1
+                    st.rerun()
+            elif water_warn_legs and not auto_avoid_water:
                 if st.button("🌊 Проложить сухой обход озер по берегу", type="primary", width="stretch"):
                     st.session_state.auto_avoid_water = True
                     st.rerun()
@@ -2411,7 +2460,7 @@ def main() -> None:
             center_lon=c_lon,
             zoom=c_zoom,
         )
-        st.pydeck_chart(deck, width="stretch", height=540)
+        st.pydeck_chart(deck, width="stretch")
 
         c_leg, c_foc = st.columns([3.2, 1.3])
         with c_leg:
