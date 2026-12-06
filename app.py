@@ -22,6 +22,7 @@ import gpxpy.gpx
 import numpy as np
 import pandas as pd
 import pydeck as pdk
+from pydeck.types import String as PdkString
 import requests
 import streamlit as st
 from pyproj import CRS, Geod, Transformer
@@ -1539,7 +1540,7 @@ def build_raster_basemap_layer(
     return pdk.Layer(
         "BitmapLayer",
         id=f"raster-basemap-{layer_name}",
-        image=data_uri,
+        image=PdkString(data_uri),
         bounds=bounds,
         pickable=False,
     )
@@ -1646,7 +1647,7 @@ def build_pydeck_map(
                     background=True,
                     background_padding=[2, 1],
                     get_size=12,
-                    character_set="auto",
+                    character_set=PdkString("auto"),
                     pickable=False,
                 )
             )
@@ -1734,7 +1735,7 @@ def build_pydeck_map(
                     background_padding=[3, 1],
                     get_size=11,
                     get_pixel_offset=[0, -14],
-                    character_set="auto",
+                    character_set=PdkString("auto"),
                     pickable=False,
                 )
             )
@@ -1794,7 +1795,7 @@ def build_pydeck_map(
                 background_padding=[4, 2],
                 get_size=12,
                 get_pixel_offset=[0, -18],
-                character_set="auto",
+                character_set=PdkString("auto"),
                 pickable=False,
             )
         )
@@ -1817,7 +1818,7 @@ def build_pydeck_map(
             get_text="label",
             get_color=[220, 38, 38, 220],
             get_size=22,
-            character_set="auto",
+            character_set=PdkString("auto"),
             pickable=True,
         )
     )
