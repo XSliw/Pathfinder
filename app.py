@@ -1,6 +1,6 @@
 """Pathfinder Tactical — тактическая навигация СК-42, многорежимная маршрутизация и GPX для AlpineQuest.
 
-Python 3.12+, Streamlit >= 1.67.0.
+Python 3.11+, Streamlit >= 1.49.0.
 Запуск: streamlit run app.py
 """
 from __future__ import annotations
@@ -65,7 +65,24 @@ SEG_OVERRIDE_FOREST = "Напрямую по лесу"
 SEG_OVERRIDES = [SEG_OVERRIDE_AUTO, SEG_OVERRIDE_TRAIL, SEG_OVERRIDE_FOREST]
 
 MAP_LAYERS = {
-    "OpenTopoMap": {
+    "OSM Standard (топо/дороги)": {
+        "tiles": ["https://tile.openstreetmap.org/{z}/{x}/{y}.png"],
+        "maxzoom": 19,
+        "attribution": "© OpenStreetMap contributors",
+    },
+    "Esri Спутник (World Imagery)": {
+        "tiles": [
+            "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"
+        ],
+        "maxzoom": 18,
+        "attribution": "Esri, Maxar, Earthstar Geographics",
+    },
+    "Carto Вектор (быстрая)": {
+        "tiles": [],
+        "maxzoom": 19,
+        "attribution": "© Carto, OpenStreetMap",
+    },
+    "OpenTopoMap (рельеф)": {
         "tiles": [
             "https://a.tile.opentopomap.org/{z}/{x}/{y}.png",
             "https://b.tile.opentopomap.org/{z}/{x}/{y}.png",
@@ -73,18 +90,6 @@ MAP_LAYERS = {
         ],
         "maxzoom": 17,
         "attribution": "© OpenStreetMap, SRTM | OpenTopoMap",
-    },
-    "OSM Standard": {
-        "tiles": ["https://tile.openstreetmap.org/{z}/{x}/{y}.png"],
-        "maxzoom": 19,
-        "attribution": "© OpenStreetMap contributors",
-    },
-    "Esri World Imagery": {
-        "tiles": [
-            "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"
-        ],
-        "maxzoom": 18,
-        "attribution": "Esri, Maxar, Earthstar Geographics",
     },
 }
 
@@ -609,7 +614,8 @@ def fetch_water_swamp_wkt(
     )
 
     last_err = ""
-    with concurrent.futures.ThreadPoolExecutor(max_workers=len(OVERPASS_ENDPOINTS)) as pool:
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=len(OVERPASS_ENDPOINTS))
+    try:
         futs = [pool.submit(_query_single_overpass, ep, query) for ep in OVERPASS_ENDPOINTS]
         for fut in concurrent.futures.as_completed(futs):
             elements, err = fut.result()
@@ -622,6 +628,8 @@ def fetch_water_swamp_wkt(
                     f"Overpass онлайн: {len(waters)} водоемов, {len(swamps)} болот",
                 )
             last_err = err
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
 
     return [], [], False, f"Офлайн-режим водоемов (Overpass: {last_err})"
 
@@ -1061,8 +1069,14 @@ def init_session_state() -> None:
         st.session_state.wp_ver = 0
     if "map_focus" not in st.session_state:
         st.session_state.map_focus = None
+    if "map_focus_label" not in st.session_state:
+        st.session_state.map_focus_label = "Весь маршрут (авто)"
+    if st.session_state.pop("pending_reset_focus", False):
+        st.session_state.map_focus_label = "Весь маршрут (авто)"
     if "auto_avoid_water" not in st.session_state:
         st.session_state.auto_avoid_water = True
+    if "pending_auto_avoid_water" in st.session_state:
+        st.session_state.auto_avoid_water = bool(st.session_state.pop("pending_auto_avoid_water"))
     if "overpass_retry" not in st.session_state:
         st.session_state.overpass_retry = 0
     if "notice_msg" not in st.session_state:
@@ -1405,8 +1419,11 @@ def fetch_basemap_mosaic(
     x_max: int,
     y_max: int,
 ) -> tuple[str | None, list[float]]:
-    """Склеивает растровую подложку (OpenTopoMap / OSM / Esri) в JPEG data-URI для BitmapLayer."""
-    cfg = MAP_LAYERS[layer_name]
+    """Склеивает растровую подложку (OSM / Esri / OpenTopoMap) в JPEG data-URI для BitmapLayer."""
+    cfg = MAP_LAYERS.get(layer_name)
+    if not cfg or not cfg.get("tiles"):
+        return None, [0.0, 0.0, 0.0, 0.0]
+
     templates = cfg["tiles"]
     cols = x_max - x_min + 1
     rows = y_max - y_min + 1
@@ -1416,10 +1433,25 @@ def fetch_basemap_mosaic(
     south, east = _tile_to_latlon(x_max + 1, y_max + 1, z)
     bounds = [west, south, east, north]
 
+    # Быстрая проверка одного центрального тайла — чтобы не висеть на недоступном сервере
+    probe_x = (x_min + x_max) // 2
+    probe_y = (y_min + y_max) // 2
+    probe_url = (
+        templates[0]
+        .replace("{z}", str(z))
+        .replace("{x}", str(probe_x))
+        .replace("{y}", str(probe_y))
+    )
+    probe_raw = _download_single_tile(probe_url)
+    if probe_raw is None:
+        return None, bounds
+
     tasks: list[tuple[int, int, str]] = []
     idx = 0
     for tx in range(x_min, x_max + 1):
         for ty in range(y_min, y_max + 1):
+            if tx == probe_x and ty == probe_y:
+                continue
             tpl = templates[idx % len(templates)]
             url = tpl.replace("{z}", str(z)).replace("{x}", str(tx)).replace("{y}", str(ty))
             tasks.append((tx - x_min, ty - y_min, url))
@@ -1428,7 +1460,14 @@ def fetch_basemap_mosaic(
     canvas = Image.new("RGB", (cols * 256, rows * 256), (235, 240, 238))
     ok_count = 0
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+    try:
+        with Image.open(io.BytesIO(probe_raw)) as tile_im:
+            canvas.paste(tile_im.convert("RGB"), ((probe_x - x_min) * 256, (probe_y - y_min) * 256))
+            ok_count += 1
+    except Exception:
+        return None, bounds
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
         fut_map = {pool.submit(_download_single_tile, url): (cx, cy) for cx, cy, url in tasks}
         for fut in concurrent.futures.as_completed(fut_map):
             cx, cy = fut_map[fut]
@@ -1441,7 +1480,8 @@ def fetch_basemap_mosaic(
                 except Exception:
                     pass
 
-    if ok_count == 0 or ok_count < len(tasks) * 0.25:
+    total_tiles = len(tasks) + 1
+    if ok_count == 0 or ok_count < total_tiles * 0.25:
         return None, bounds
 
     buf = io.BytesIO()
@@ -1457,7 +1497,10 @@ def build_raster_basemap_layer(
     center_lon: float,
     zoom: float,
 ) -> pdk.Layer | None:
-    """Формирует растровый слой подложки OpenTopoMap / OSM Standard / Esri World Imagery."""
+    """Формирует растровый слой подложки (OSM / Esri / OpenTopoMap); для Carto Вектор возвращает None."""
+    cfg = MAP_LAYERS.get(layer_name)
+    if not cfg or not cfg.get("tiles"):
+        return None
     if ref_coords:
         lats = [c[0] for c in ref_coords]
         lons = [c[1] for c in ref_coords]
@@ -2052,10 +2095,10 @@ def build_elevation_chart(elev_df: pd.DataFrame, cp_markers_df: pd.DataFrame) ->
     if cp_markers_df.empty:
         return area.properties(height=280).interactive()
 
-    rules = alt.Chart(cp_markers_df).mark_rule(color="#94a3b8", strokeDash=[4, 4]).encode(x="dist_km:Q")
+    rules = alt.Chart(cp_markers_df).mark_rule(color="#64748b", strokeDash=[4, 4]).encode(x="dist_km:Q")
     labels = (
         alt.Chart(cp_markers_df)
-        .mark_text(align="left", dx=4, dy=-8, color="#e2e8f0", fontSize=11)
+        .mark_text(align="left", dx=5, dy=-9, color="#0f172a", fontWeight="bold", fontSize=11)
         .encode(x="dist_km:Q", y="elev_m:Q", text="label:N")
     )
     pts = (
@@ -2280,6 +2323,18 @@ def generate_training_march(
 # ГЛАВНЫЙ ИНТЕРФЕЙС STREAMLIT (САЙДБАР + 3 ВКЛАДКИ)
 # =============================================================================
 
+ROUTING_MODE_LABELS = {
+    MODE_HYBRID: "Гибрид (тропы + полигоны + лес)",
+    MODE_POLYGON: "Сквозь полигоны (без запретов)",
+    MODE_OFFROAD: "Внедорожный (лес + обход воды)",
+    MODE_BEELINE: "Чистый азимут («по птичке»)",
+}
+
+
+def _clamp(value: float, lo: float, hi: float) -> float:
+    return max(lo, min(hi, float(value)))
+
+
 def main() -> None:
     st.set_page_config(
         page_title=APP_TITLE,
@@ -2293,8 +2348,9 @@ def main() -> None:
         """
         <style>
         .block-container {
-            padding-top: 4rem !important;
-            padding-bottom: 2.5rem;
+            padding-top: 2.6rem !important;
+            padding-bottom: 2rem;
+            max-width: 1440px;
         }
         .stTabs [data-baseweb="tab-list"] {
             gap: 6px;
@@ -2306,43 +2362,66 @@ def main() -> None:
         .stTabs [data-baseweb="tab"] {
             white-space: nowrap;
             flex-shrink: 0;
-            padding-left: 12px;
-            padding-right: 12px;
+            padding: 8px 14px;
+            font-weight: 600;
         }
         @media (max-width: 768px) {
             .block-container {
-                padding-top: 4.4rem !important;
-                padding-left: 0.75rem !important;
-                padding-right: 0.75rem !important;
+                padding-top: 3.4rem !important;
+                padding-left: 0.65rem !important;
+                padding-right: 0.65rem !important;
+            }
+            .aq-hud {
+                padding: 8px 10px !important;
+                font-size: 12.5px !important;
             }
         }
-        .crosshair-bar {
-            background: linear-gradient(90deg, #0f172a 0%, #1e293b 100%);
-            color: #f8fafc;
-            border: 1px solid #334155;
+        /* Тактическая верхняя плашка в стиле AlpineQuest */
+        .aq-hud {
+            background: linear-gradient(90deg, #0b1320 0%, #162235 100%);
+            color: #f1f5f9;
+            border: 1px solid #2b3c54;
             border-radius: 10px;
-            padding: 10px 16px;
-            margin-bottom: 10px;
+            padding: 9px 14px;
+            margin-bottom: 8px;
             display: flex;
             flex-wrap: wrap;
             align-items: center;
             justify-content: space-between;
-            gap: 12px;
-            font-size: 13.5px;
-        }
-        .crosshair-bar code {
-            background: #334155;
-            color: #38bdf8;
-            padding: 2px 6px;
-            border-radius: 4px;
+            gap: 10px;
             font-size: 13px;
+            box-shadow: 0 2px 10px rgba(15, 23, 42, 0.14);
+        }
+        .aq-hud-group {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 8px;
+        }
+        .aq-badge {
+            background: #1e293b;
+            border: 1px solid #334155;
+            color: #38bdf8;
+            padding: 2px 7px;
+            border-radius: 5px;
+            font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+            font-size: 12.5px;
+            font-weight: 600;
+        }
+        .aq-badge-green {
+            color: #34d399;
+        }
+        .aq-badge-amber {
+            color: #fbbf24;
         }
         .legend-strip {
             display: flex;
             flex-wrap: wrap;
-            gap: 14px;
-            font-size: 13px;
-            padding: 6px 2px 10px 2px;
+            align-items: center;
+            gap: 12px;
+            font-size: 12.5px;
+            color: #334155;
+            padding: 4px 2px 6px 2px;
         }
         .legend-dot {
             display: inline-block;
@@ -2350,7 +2429,7 @@ def main() -> None:
             height: 4px;
             border-radius: 2px;
             vertical-align: middle;
-            margin-right: 6px;
+            margin-right: 5px;
         }
         </style>
         """,
@@ -2358,71 +2437,86 @@ def main() -> None:
     )
 
     # -------------------------------------------------------------------------
-    # САЙДБАР
+    # САЙДБАР (КОМПАКТНЫЙ, В СТИЛЕ ALPINEQUEST)
     # -------------------------------------------------------------------------
     with st.sidebar:
-        st.title("🧭 Pathfinder Tactical")
+        st.markdown("### 🧭 Pathfinder Tactical")
+        st.caption("Навигация СК-42 · Маршрут · GPX для AlpineQuest")
 
-        st.subheader("1. Режим движения группы")
-        routing_mode = st.selectbox("Алгоритм маршрутизации", ROUTING_MODES, index=0)
-        max_detour = st.slider(
-            "Anti-Detour (макс. крюк к птичке)",
-            min_value=1.1,
-            max_value=3.5,
-            value=1.7,
-            step=0.1,
-            help="Если дорожный объезд длиннее прямой больше чем в N раз — автоматический срез через лес по азимуту.",
+        st.markdown("**🗺️ Карта и слои**")
+        map_layer = st.selectbox(
+            "Подложка карты",
+            list(MAP_LAYERS.keys()),
+            index=0,
+            label_visibility="collapsed",
+        )
+        c_g1, c_g2 = st.columns(2)
+        show_sk42_grid = c_g1.toggle("Сетка 1 км", value=True)
+        show_km_posts = c_g2.toggle("Отметки км", value=True)
+
+        st.divider()
+        st.markdown("**🧭 Режим маршрута**")
+        routing_mode = st.selectbox(
+            "Алгоритм маршрутизации",
+            ROUTING_MODES,
+            index=0,
+            format_func=lambda m: ROUTING_MODE_LABELS.get(m, m),
+            label_visibility="collapsed",
         )
         auto_avoid_water = st.toggle(
-            "Авто-обход озер по берегу",
+            "Обход озёр по берегу",
             key="auto_avoid_water",
-            help="При движении напрямую по лесу автоматически огибает озера по сухой кромке (+30 м).",
+            help="При движении по лесу огибает водоёмы по сухой кромке (+30 м).",
         )
+        if routing_mode in (MODE_HYBRID, MODE_POLYGON):
+            max_detour = st.slider(
+                "Макс. крюк по дороге (× к прямой)",
+                min_value=1.1,
+                max_value=3.5,
+                value=1.7,
+                step=0.1,
+                help="Если объезд по тропе длиннее прямой больше чем в N раз — срез напрямую по лесу.",
+            )
+        else:
+            max_detour = 1.7
 
         st.divider()
-        st.subheader("2. Геодезия СК-42 и карта")
-        zone_choice = st.radio(
-            "Зона СК-42 (Гаусса — Крюгера)",
-            options=[5, 6],
-            index=0 if st.session_state.sk42_zone == 5 else 1,
-            format_func=lambda z: f"Зона {z} (L0 = {6 * z - 3}°E)",
-            horizontal=True,
-        )
-        if zone_choice != st.session_state.sk42_zone:
-            st.session_state.sk42_zone = zone_choice
-            st.session_state.waypoints = recalc_df_for_zone(st.session_state.waypoints, zone_choice)
-            st.session_state.wp_ver += 1
-            st.rerun()
+        with st.expander("⚙️ Геодезия СК-42 и темп марша", expanded=False):
+            zone_choice = st.radio(
+                "Зона СК-42",
+                options=[5, 6],
+                index=0 if st.session_state.sk42_zone == 5 else 1,
+                format_func=lambda z: f"Зона {z} ({6 * z - 3}°E)",
+                horizontal=True,
+            )
+            if zone_choice != st.session_state.sk42_zone:
+                st.session_state.sk42_zone = zone_choice
+                st.session_state.waypoints = recalc_df_for_zone(st.session_state.waypoints, zone_choice)
+                st.session_state.wp_ver += 1
+                st.rerun()
 
-        zone = st.session_state.sk42_zone
-        mag_decl = st.number_input(
-            "Магнитное склонение (°)",
-            min_value=-25.0,
-            max_value=25.0,
-            value=8.5,
-            step=0.1,
-            help="Восточное склонение со знаком '+'. Для Беларуси около +8.5°.",
-        )
+            zone = st.session_state.sk42_zone
+            mag_decl = st.number_input(
+                "Магнитное склонение (°)",
+                min_value=-25.0,
+                max_value=25.0,
+                value=8.5,
+                step=0.1,
+                help="Восточное склонение со знаком '+'. Для Беларуси около +8.5°.",
+            )
 
-        map_layer = st.selectbox("Слой топокарты", list(MAP_LAYERS.keys()), index=0)
-        c_g1, c_g2 = st.columns(2)
-        show_sk42_grid = c_g1.toggle("Сетка СК-42", value=True)
-        show_km_posts = c_g2.toggle("Столбики км", value=True)
+            c_s1, c_s2 = st.columns(2)
+            trail_speed = c_s1.number_input("Тропа (км/ч)", 2.0, 9.0, 4.5, 0.1)
+            forest_speed = c_s2.number_input("Лес (км/ч)", 1.0, 6.0, 2.8, 0.1)
 
-        st.divider()
-        st.subheader("3. Темп и формула Нейсмита")
-        c_s1, c_s2 = st.columns(2)
-        trail_speed = c_s1.number_input("Тропа (км/ч)", 2.0, 9.0, 4.5, 0.1)
-        forest_speed = c_s2.number_input("Лес (км/ч)", 1.0, 6.0, 2.8, 0.1)
+            c_w1, c_w2 = st.columns(2)
+            pack_weight = c_w1.slider("Груз (кг)", 0, 45, 22)
+            soldier_height = c_w2.number_input("Рост (см)", 150, 215, 178, 1)
 
-        c_w1, c_w2 = st.columns(2)
-        pack_weight = c_w1.slider("Выкладка (кг)", 0, 45, 22)
-        soldier_height = c_w2.number_input("Рост (см)", 150, 215, 178, 1)
-
-        is_night = st.toggle("Ночной марш (×1.3 ко времени)", value=False)
-        c_t1, c_t2 = st.columns(2)
-        start_clock = c_t1.time_input("Старт", value=time(6, 0))
-        auto_halts = c_t2.checkbox("Привалы 10/50", value=True, help="Авто-привал 10 мин каждые 50 мин хода.")
+            is_night = st.toggle("Ночной марш (×1.3)", value=False)
+            c_t1, c_t2 = st.columns(2)
+            start_clock = c_t1.time_input("Старт", value=time(6, 0))
+            auto_halts = c_t2.checkbox("Привалы 10/50", value=True, help="Авто-привал 10 мин каждые 50 мин хода.")
 
     # -------------------------------------------------------------------------
     # РАСЧЕТ ВОДОЕМОВ, ПАРАЛЛЕЛЬНЫХ ПЛЕЧ, РЕЛЬЕФА И КАРТОЧКИ
@@ -2483,93 +2577,109 @@ def main() -> None:
         st.session_state.notice_msg = None
 
     # -------------------------------------------------------------------------
-    # ТРИ ВКЛАДКИ ИНТЕРФЕЙСА
+    # ТРИ ВКЛАДКИ ИНТЕРФЕЙСА (В СТИЛЕ ALPINEQUEST)
     # -------------------------------------------------------------------------
     tab_map, tab_card, tab_gpx = st.tabs(
         [
-            "🗺️ Карта и Редактор КП",
-            "🧭 Азимутальная карточка и Рельеф",
-            "📁 GPX и Генератор марша",
+            "🗺️ Карта",
+            "📋 Карточка марша",
+            "📦 GPX и Генератор",
         ]
     )
 
     # =========================================================================
-    # ВКЛАДКА 1: КАРТА И РЕДАКТОР КП
+    # ВКЛАДКА 1: КАРТА И ТОЧКИ МАРШРУТА
     # =========================================================================
     with tab_map:
         auto_lat, auto_lon, auto_zoom = auto_view_for_coords(all_route_coords or all_wp_coords)
-        if st.session_state.map_focus is not None:
-            c_lat, c_lon, c_zoom = st.session_state.map_focus
-        else:
+
+        focus_opts = ["Весь маршрут (авто)"] + [
+            f"КП {int(r['№'])}: {r['Имя']}" for _, r in waypoints_df.iterrows()
+        ]
+        if st.session_state.map_focus_label not in focus_opts:
+            st.session_state.map_focus_label = "Весь маршрут (авто)"
+
+        # Вычисляем центр камеры без лишних st.rerun()
+        cur_focus_label = st.session_state.map_focus_label
+        if cur_focus_label == "Весь маршрут (авто)":
             c_lat, c_lon, c_zoom = auto_lat, auto_lon, auto_zoom
+        else:
+            sel_i = focus_opts.index(cur_focus_label) - 1
+            c_lat = float(waypoints_df.iloc[sel_i]["lat"])
+            c_lon = float(waypoints_df.iloc[sel_i]["lon"])
+            c_zoom = 14.0
 
         cx_sk, cy_sk = wgs_to_sk(c_lat, c_lon, zone)
         c_square = sk42_square_and_snail(cx_sk, cy_sk)
+        hh_hud, mm_hud = divmod(int(round(summary["total_min"])), 60)
 
+        # Компактная тактическая HUD-плашка (прицел + сводка марша)
         st.markdown(
             f"""
-            <div class="crosshair-bar">
-                <div><strong>🎯 Прицел центра карты</strong> &nbsp;|&nbsp;
-                    <code>{c_square}</code> &nbsp;
-                    СК-42 (Зона {zone}): <code>X={cx_sk}</code> <code>Y={cy_sk}</code>
+            <div class="aq-hud">
+                <div class="aq-hud-group">
+                    <span>🎯</span>
+                    <span class="aq-badge">{c_square}</span>
+                    <span>СК-42 (З.{zone}):</span>
+                    <span class="aq-badge">X={cx_sk}</span>
+                    <span class="aq-badge">Y={cy_sk}</span>
+                    <span style="opacity:0.75">({c_lat:.5f}, {c_lon:.5f})</span>
                 </div>
-                <div>WGS-84: <code>{c_lat:.6f}, {c_lon:.6f}</code> &nbsp;|&nbsp;
-                    <strong>{summary['total_real_km']:.2f} км</strong> · ETA <strong>{summary['eta_final']}</strong>
+                <div class="aq-hud-group">
+                    <span class="aq-badge aq-badge-green">{summary['total_real_km']:.2f} км</span>
+                    <span class="aq-badge">+{int(round(summary['total_ascent']))}м / -{int(round(summary['total_descent']))}м</span>
+                    <span class="aq-badge aq-badge-amber">{hh_hud}ч {mm_hud:02d}м · ETA {summary['eta_final']}</span>
+                    <span class="aq-badge">КП {len(active_df)}/{len(waypoints_df)}</span>
                 </div>
             </div>
             """,
             unsafe_allow_html=True,
         )
 
+        # Статусная строка + 1-клик исправление (показываем предупреждения только при необходимости)
         water_warn_legs = [lg for lg in legs if lg["water_warning"]]
-        col_st1, col_st2 = st.columns([2.8, 1.6])
-        with col_st1:
-            if not overpass_online:
-                st.info(f"🛰️ {overpass_msg} — лесные участки строятся в офлайн-режиме.")
-            elif water_warn_legs:
-                names_w = ", ".join(f"Этап {lg['leg_idx'] + 1}" for lg in water_warn_legs)
-                st.error(
-                    f"⚠️ Луч пересекает открытую воду ({names_w})! Участок подсвечен красным."
-                )
-            elif wet_wp_indices:
-                st.warning(
-                    f"💧 {len(wet_wp_indices)} КП попадает в акваторию водоема. Нажмите «Вынести точки с воды на сушу»."
-                )
-            else:
-                st.caption(f"🟢 {overpass_msg} · Активных КП: {len(active_df)} из {len(waypoints_df)}")
-
-        with col_st2:
-            if not overpass_online:
-                if st.button("🔄 Повторить загрузку водоемов", width="stretch"):
-                    st.session_state.overpass_retry += 1
-                    st.rerun()
-            elif water_warn_legs and not auto_avoid_water:
-                if st.button("🌊 Проложить сухой обход озер по берегу", type="primary", width="stretch"):
-                    st.session_state.auto_avoid_water = True
-                    st.rerun()
-            else:
-                if st.button(
-                    "🏖️ Вынести точки с воды на сушу",
-                    disabled=not wet_wp_indices,
-                    width="stretch",
-                ):
-                    fixed_df = waypoints_df.copy()
-                    shifted_count = 0
-                    for idx in wet_wp_indices:
-                        new_lat, new_lon, moved = shift_point_to_dry_land(
-                            float(fixed_df.at[idx, "lat"]),
-                            float(fixed_df.at[idx, "lon"]),
-                            water_polys,
-                            buffer_deg=0.00035,
-                        )
-                        if moved:
-                            nx, ny = wgs_to_sk(new_lat, new_lon, zone)
-                            fixed_df.at[idx, "lat"] = new_lat
-                            fixed_df.at[idx, "lon"] = new_lon
-                            fixed_df.at[idx, "X_SK42"] = nx
-                            fixed_df.at[idx, "Y_SK42"] = ny
-                            shifted_count += 1
-                    bump_waypoints(fixed_df, zone, f"Вынесено на сушу точек: {shifted_count}")
+        if not overpass_online or water_warn_legs or wet_wp_indices:
+            col_st1, col_st2 = st.columns([2.8, 1.4])
+            with col_st1:
+                if not overpass_online:
+                    st.info(f"🛰️ {overpass_msg} — лесные участки строятся в офлайн-режиме.")
+                elif water_warn_legs:
+                    names_w = ", ".join(f"Этап {lg['leg_idx'] + 1}" for lg in water_warn_legs)
+                    st.error(
+                        f"⚠️ Луч пересекает открытую воду ({names_w})! Участок подсвечен красным."
+                    )
+                elif wet_wp_indices:
+                    st.warning(
+                        f"💧 {len(wet_wp_indices)} КП попадает в акваторию водоёма — можно вынести на берег."
+                    )
+            with col_st2:
+                if not overpass_online:
+                    if st.button("🔄 Повторить Overpass", width="stretch"):
+                        st.session_state.overpass_retry += 1
+                        st.rerun()
+                elif water_warn_legs and not auto_avoid_water:
+                    if st.button("🌊 Включить обход озёр", type="primary", width="stretch"):
+                        st.session_state.pending_auto_avoid_water = True
+                        st.rerun()
+                elif wet_wp_indices:
+                    if st.button("🏖️ Вынести КП на сушу", type="primary", width="stretch"):
+                        fixed_df = waypoints_df.copy()
+                        shifted_count = 0
+                        for idx in wet_wp_indices:
+                            new_lat, new_lon, moved = shift_point_to_dry_land(
+                                float(fixed_df.at[idx, "lat"]),
+                                float(fixed_df.at[idx, "lon"]),
+                                water_polys,
+                                buffer_deg=0.00035,
+                            )
+                            if moved:
+                                nx, ny = wgs_to_sk(new_lat, new_lon, zone)
+                                fixed_df.at[idx, "lat"] = new_lat
+                                fixed_df.at[idx, "lon"] = new_lon
+                                fixed_df.at[idx, "X_SK42"] = nx
+                                fixed_df.at[idx, "Y_SK42"] = ny
+                                shifted_count += 1
+                        bump_waypoints(fixed_df, zone, f"Вынесено на сушу точек: {shifted_count}")
 
         deck = build_pydeck_map(
             waypoints_df=waypoints_df,
@@ -2586,45 +2696,34 @@ def main() -> None:
         )
         st.pydeck_chart(deck, width="stretch")
 
-        c_leg, c_foc = st.columns([3.2, 1.3])
+        # Нижняя панель карты: легенда + фокус на КП
+        c_leg, c_foc = st.columns([3.0, 1.4])
         with c_leg:
             st.markdown(
                 """
                 <div class="legend-strip">
                     <span><i class="legend-dot" style="background:#10b981"></i>Тропа / дорога</span>
-                    <span><i class="legend-dot" style="background:#0ea5e9"></i>Полигон (снят access)</span>
-                    <span><i class="legend-dot" style="background:#f97316"></i>Лес по азимуту / берег</span>
-                    <span><i class="legend-dot" style="background:#ef4444"></i>Пересечение воды!</span>
+                    <span><i class="legend-dot" style="background:#0ea5e9"></i>Полигон</span>
+                    <span><i class="legend-dot" style="background:#f97316"></i>Лес / берег</span>
+                    <span><i class="legend-dot" style="background:#ef4444"></i>Вода!</span>
                 </div>
                 """,
                 unsafe_allow_html=True,
             )
         with c_foc:
-            focus_opts = ["Весь маршрут (авто)"] + [
-                f"КП {int(r['№'])}: {r['Имя']}" for _, r in waypoints_df.iterrows()
-            ]
-            foc_sel = st.selectbox("Фокус прицела", focus_opts, label_visibility="collapsed")
-            if foc_sel == "Весь маршрут (авто)":
-                if st.session_state.map_focus is not None:
-                    st.session_state.map_focus = None
-                    st.rerun()
-            else:
-                sel_i = focus_opts.index(foc_sel) - 1
-                target_focus = (
-                    float(waypoints_df.iloc[sel_i]["lat"]),
-                    float(waypoints_df.iloc[sel_i]["lon"]),
-                    14.0,
-                )
-                if st.session_state.map_focus != target_focus:
-                    st.session_state.map_focus = target_focus
-                    st.rerun()
+            st.selectbox(
+                "Фокус прицела",
+                focus_opts,
+                key="map_focus_label",
+                label_visibility="collapsed",
+            )
 
         st.divider()
 
         hdr_c1, hdr_c2 = st.columns([2.2, 1.5])
-        hdr_c1.subheader("📍 Редактор контрольных точек (КП)")
+        hdr_c1.markdown("#### 📍 Точки маршрута (КП)")
         coord_mode = hdr_c2.radio(
-            "Формат отображения / ввода",
+            "Формат координат",
             ["СК-42 (X / Y)", "WGS-84 (Lat / Lon)"],
             horizontal=True,
             label_visibility="collapsed",
@@ -2678,10 +2777,10 @@ def main() -> None:
             st.session_state.wp_ver += 1
             st.rerun()
 
-        # Кнопки быстрого редактирования под таблицей
+        # Компактные кнопки управления точками
         n_wp = len(waypoints_df)
         wp_choices = [f"#{int(r['№'])} {r['Имя']}" for _, r in waypoints_df.iterrows()]
-        b_sel, b_ins, b_up, b_dn, b_inv, b_pre = st.columns([1.5, 1.4, 0.8, 0.8, 1.2, 1.5])
+        b_sel, b_ins, b_up, b_dn, b_inv, b_pre = st.columns([1.6, 1.3, 0.75, 0.75, 1.1, 1.4])
         selected_idx = 0
         if wp_choices:
             sel_label = b_sel.selectbox("Выбор КП", wp_choices, label_visibility="collapsed")
@@ -2689,7 +2788,7 @@ def main() -> None:
         else:
             b_sel.caption("Нет точек")
 
-        if b_ins.button("➕ Вставить КП после", disabled=n_wp < 2 or selected_idx >= n_wp - 1, width="stretch"):
+        if b_ins.button("➕ Между КП", disabled=n_wp < 2 or selected_idx >= n_wp - 1, width="stretch"):
             p_a = waypoints_df.iloc[selected_idx]
             p_b = waypoints_df.iloc[selected_idx + 1]
             mid_lat = round((float(p_a["lat"]) + float(p_b["lat"])) / 2.0, 6)
@@ -2715,13 +2814,13 @@ def main() -> None:
             )
             bump_waypoints(merged, zone, "Вставлен новый КП ровно посередине плеча")
 
-        if b_up.button("⬆️ Вверх", disabled=selected_idx <= 0, width="stretch"):
+        if b_up.button("⬆️", help="Поднять точку выше", disabled=selected_idx <= 0, width="stretch"):
             swapped = waypoints_df.copy()
             r1, r2 = swapped.iloc[selected_idx - 1].copy(), swapped.iloc[selected_idx].copy()
             swapped.iloc[selected_idx - 1], swapped.iloc[selected_idx] = r2, r1
             bump_waypoints(swapped, zone, "Точка сдвинута вверх")
 
-        if b_dn.button("⬇️ Вниз", disabled=selected_idx >= n_wp - 1, width="stretch"):
+        if b_dn.button("⬇️", help="Опустить точку ниже", disabled=selected_idx >= n_wp - 1, width="stretch"):
             swapped = waypoints_df.copy()
             r1, r2 = swapped.iloc[selected_idx].copy(), swapped.iloc[selected_idx + 1].copy()
             swapped.iloc[selected_idx], swapped.iloc[selected_idx + 1] = r2, r1
@@ -2730,8 +2829,8 @@ def main() -> None:
         if b_inv.button("🔄 А ↔ Б", disabled=n_wp < 2, width="stretch"):
             bump_waypoints(waypoints_df.iloc[::-1].reset_index(drop=True), zone, "Маршрут инвертирован (А ↔ Б)")
 
-        if b_pre.button("🌲 Пресет: Лосвидо–Должа", width="stretch"):
-            st.session_state.map_focus = None
+        if b_pre.button("🌲 Пресет", help="Загрузить эталонный марш Лосвидо — Должа (~30 км)", width="stretch"):
+            st.session_state.pending_reset_focus = True
             bump_waypoints(
                 build_waypoints_df(PRESET_LOSVIDO_DOLZHA, zone),
                 zone,
@@ -2740,7 +2839,7 @@ def main() -> None:
 
         # Инструменты тактической геодезии
         tool_c1, tool_c2 = st.columns(2)
-        with tool_c1.expander("📐 Полярная засечка (Луч + Дальность как в AlpineQuest)"):
+        with tool_c1.expander("📐 Полярная засечка (Луч + Дальность)"):
             if waypoints_df.empty:
                 st.caption("Добавьте хотя бы одну опорную точку.")
             else:
@@ -2804,12 +2903,14 @@ def main() -> None:
                     except Exception as exc:
                         st.error(f"Ошибка параметров засечки: {exc}")
 
-        with tool_c2.expander("🎯 Ввод точки по «Квадрату и Улитке» (СК-42)"):
-            def_x100 = int(waypoints_df.iloc[-1]["X_SK42"]) // 100_000 if not waypoints_df.empty else 61
-            def_y100 = int(waypoints_df.iloc[-1]["Y_SK42"]) // 100_000 if not waypoints_df.empty else zone * 10 + 3
+        with tool_c2.expander("🎯 Ввод по «Квадрату и Улитке» (СК-42)"):
+            raw_x100 = int(waypoints_df.iloc[-1]["X_SK42"]) // 100_000 if not waypoints_df.empty else 61
+            raw_y100 = int(waypoints_df.iloc[-1]["Y_SK42"]) // 100_000 if not waypoints_df.empty else zone * 10 + 3
+            def_x100 = int(_clamp(raw_x100, 1, 99))
+            def_y100 = int(_clamp(raw_y100, 10, 99))
 
             q_c1, q_c2, q_c3 = st.columns(3)
-            x100 = q_c1.number_input("Блок X (100 км)", 40, 80, def_x100, 1)
+            x100 = q_c1.number_input("Блок X (100 км)", 1, 99, def_x100, 1)
             y100 = q_c2.number_input("Блок Y (с зоной)", 10, 99, def_y100, 1)
             sq_in = q_c3.text_input("Квадрат (4 цифры)", value="4014", max_chars=4)
 
@@ -2845,7 +2946,7 @@ def main() -> None:
                     st.error(str(exc))
 
     # =========================================================================
-    # ВКЛАДКА 2: АЗИМУТАЛЬНАЯ КАРТОЧКА И РЕЛЬЕФ
+    # ВКЛАДКА 2: КАРТОЧКА МАРША И РЕЛЬЕФ
     # =========================================================================
     with tab_card:
         if card_df.empty:
@@ -2946,32 +3047,32 @@ def main() -> None:
                 if st.button("📌 Импортировать точки из GPX в редактор", type="primary", width="stretch"):
                     try:
                         imp_df = import_gpx_to_waypoints(uploaded_gpx.getvalue(), zone)
-                        st.session_state.map_focus = None
+                        st.session_state.pending_reset_focus = True
                         bump_waypoints(imp_df, zone, f"Импортировано КП из GPX: {len(imp_df)}")
                     except Exception as exc:
                         st.error(f"Не удалось прочитать GPX: {exc}")
 
         st.divider()
-        st.subheader("🎯 Авто-генератор тренировочного марша (зигзаг по сухим точкам)")
+        st.subheader("🎯 Авто-генератор тренировочного марша")
         st.caption(
-            "Автоматически нарезает 6–8 сухих КП между Стартом и Финишем (или по полигону, если Старт = Финиш) "
+            "Подбирает 6–8 сухих КП между Стартом и Финишем (или по кольцу, если Старт = Финиш) "
             "нужной суммарной длины (±10%) с проверкой на водоемы и болота."
         )
 
-        def_s_lat = float(active_df.iloc[0]["lat"]) if not active_df.empty else 55.3200
-        def_s_lon = float(active_df.iloc[0]["lon"]) if not active_df.empty else 30.1400
-        def_f_lat = float(active_df.iloc[-1]["lat"]) if len(active_df) >= 2 else 55.3480
-        def_f_lon = float(active_df.iloc[-1]["lon"]) if len(active_df) >= 2 else 30.2180
+        def_s_lat = _clamp(float(active_df.iloc[0]["lat"]) if not active_df.empty else 55.3200, -85.0, 85.0)
+        def_s_lon = _clamp(float(active_df.iloc[0]["lon"]) if not active_df.empty else 30.1400, -180.0, 180.0)
+        def_f_lat = _clamp(float(active_df.iloc[-1]["lat"]) if len(active_df) >= 2 else 55.3480, -85.0, 85.0)
+        def_f_lon = _clamp(float(active_df.iloc[-1]["lon"]) if len(active_df) >= 2 else 30.2180, -180.0, 180.0)
 
         gc1, gc2, gc3 = st.columns(3)
         with gc1:
             st.markdown("**Точка Старта (WGS-84)**")
-            gen_s_lat = st.number_input("Старт Lat", 50.0, 62.0, def_s_lat, 0.001, format="%.5f")
-            gen_s_lon = st.number_input("Старт Lon", 20.0, 45.0, def_s_lon, 0.001, format="%.5f")
+            gen_s_lat = st.number_input("Старт Lat", -85.0, 85.0, def_s_lat, 0.001, format="%.5f")
+            gen_s_lon = st.number_input("Старт Lon", -180.0, 180.0, def_s_lon, 0.001, format="%.5f")
         with gc2:
             st.markdown("**Точка Финиша (WGS-84)**")
-            gen_f_lat = st.number_input("Финиш Lat", 50.0, 62.0, def_f_lat, 0.001, format="%.5f")
-            gen_f_lon = st.number_input("Финиш Lon", 20.0, 45.0, def_f_lon, 0.001, format="%.5f")
+            gen_f_lat = st.number_input("Финиш Lat", -85.0, 85.0, def_f_lat, 0.001, format="%.5f")
+            gen_f_lon = st.number_input("Финиш Lon", -180.0, 180.0, def_f_lon, 0.001, format="%.5f")
         with gc3:
             st.markdown("**Параметры марша**")
             gen_target_km = st.slider("Целевой километраж (км)", 5.0, 60.0, 30.0, 1.0)
@@ -2990,7 +3091,7 @@ def main() -> None:
                     zone=zone,
                     seed=int(gen_seed),
                 )
-            st.session_state.map_focus = None
+            st.session_state.pending_reset_focus = True
             bump_waypoints(gen_df, zone, gen_msg)
 
 
